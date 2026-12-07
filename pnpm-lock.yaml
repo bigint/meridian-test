@@ -226,6 +226,15 @@ importers:
         specifier: ^8.4.1
         version: 8.4.1(@types/node@26.6.11)
 
+  apps/worker:
+    dependencies:
+      pg:
+        specifier: ^8.23.1
+        version: 8.23.1
+      redis:
+        specifier: ^6.4.0
+        version: 6.4.0
+
 packages:
 
   '@oxc-project/types@0.160.0':

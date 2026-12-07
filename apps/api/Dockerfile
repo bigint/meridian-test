@@ -18,6 +18,8 @@ FROM node:24-alpine
 WORKDIR /repo/apps/api
 ENV NODE_ENV=production
 COPY --from=install /repo /repo
+# Owned by node, so a volume mounted here starts writable by the app.
+RUN mkdir /data && chown node:node /data
 USER node
 EXPOSE 8080
 CMD ["node", "src/server.js"]

@@ -1,10 +1,18 @@
+import { appendFile, mkdir, readFile, readdir } from "node:fs/promises";
 import { createServer } from "node:http";
+import { hostname } from "node:os";
+import { join } from "node:path";
 import pg from "pg";
 import { createClient } from "redis";
 
 const port = Number(process.env.PORT ?? 8080);
 const databaseUrl = process.env.DATABASE_URL;
 const redisUrl = process.env.REDIS_URL;
+// Testing knobs, all off by default.
+const startDelay = Number(process.env.START_DELAY ?? 0) * 1000;
+const failHealth = process.env.FAIL_HEALTH === "1";
+const dataDir = process.env.DATA_DIR;
+const startedAt = new Date();
 
 if (!databaseUrl || !redisUrl) {
   console.error("DATABASE_URL and REDIS_URL must be set");
@@ -32,7 +40,15 @@ const migrate = async () => {
           id BIGSERIAL PRIMARY KEY,
           body TEXT NOT NULL,
           created_at TIMESTAMPTZ NOT NULL DEFAULT now()
-        )
+        );
+        CREATE TABLE IF NOT EXISTS jobs (
+          id BIGSERIAL PRIMARY KEY,
+          input TEXT NOT NULL,
+          output TEXT,
+          worker TEXT,
+          created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+          done_at TIMESTAMPTZ
+        );
       `);
       console.log("postgres ready");
       return;
@@ -72,8 +88,25 @@ const health = async () => {
     check(() => db.query("SELECT 1")),
     check(() => cache.ping()),
   ]);
-  return { ok: postgres.ok && redis.ok, postgres, redis };
+  const waiting = Date.now() - startedAt.getTime() < startDelay;
+  const ok = postgres.ok && redis.ok && !waiting && !failHealth;
+  return { ok, postgres, redis, ...(waiting && { waiting: true }), ...(failHealth && { failing: true }) };
 };
+
+const whoami = () => ({
+  service: process.env.MERIDIAN_SERVICE_NAME ?? null,
+  project: process.env.MERIDIAN_PROJECT_NAME ?? null,
+  node: process.env.MERIDIAN_NODE_NAME ?? null,
+  commit: process.env.MERIDIAN_GIT_COMMIT_SHA ?? null,
+  domain: process.env.MERIDIAN_PUBLIC_DOMAIN ?? null,
+  private_domain: process.env.MERIDIAN_PRIVATE_DOMAIN ?? null,
+  version: process.env.APP_VERSION ?? null,
+  container: hostname(),
+  started_at: startedAt.toISOString(),
+});
+
+// Memory held on purpose by POST /stress, so a memory limit can be hit.
+const held = [];
 
 const NOTES_KEY = "notes:latest";
 
@@ -101,13 +134,11 @@ const routes = {
     200,
     {
       app: "meridian-test",
-      service: process.env.MERIDIAN_SERVICE_NAME ?? null,
-      project: process.env.MERIDIAN_PROJECT_NAME ?? null,
-      commit: process.env.MERIDIAN_GIT_COMMIT_SHA ?? null,
-      domain: process.env.MERIDIAN_PUBLIC_DOMAIN ?? null,
-      endpoints: ["GET /health", "GET /visits", "GET /notes", "POST /notes"],
+      ...whoami(),
+      endpoints: Object.keys(routes),
     },
   ],
+  "GET /whoami": async () => [200, whoami()],
   "GET /health": async () => {
     const result = await health();
     return [result.ok ? 200 : 503, result];
@@ -125,6 +156,73 @@ const routes = {
     }
     return [201, await addNote(body.trim())];
   },
+  // Queues a job for the worker, which writes the result back to Postgres.
+  "POST /jobs": async (req) => {
+    const { input } = await readJson(req);
+    if (typeof input !== "string" || !input.trim()) {
+      return [400, { error: 'send JSON like {"input": "hello"}' }];
+    }
+    const { rows } = await db.query(
+      "INSERT INTO jobs (input) VALUES ($1) RETURNING id, input, created_at",
+      [input.trim()],
+    );
+    await cache.lPush("jobs", String(rows[0].id));
+    return [202, rows[0]];
+  },
+  "GET /jobs": async () => {
+    const { rows } = await db.query(
+      "SELECT id, input, output, worker, created_at, done_at FROM jobs ORDER BY id DESC LIMIT 20",
+    );
+    return [200, { queued: await cache.lLen("jobs"), jobs: rows }];
+  },
+  // Answers after ?ms=, to keep a request open across a deploy.
+  "GET /slow": async (req) => {
+    const ms = Math.min(Number(new URL(req.url, "http://x").searchParams.get("ms") ?? 5000), 60_000);
+    await sleep(ms);
+    return [200, { slept: ms, ...whoami() }];
+  },
+  // Exits the process right after answering, to test the restart policy.
+  "POST /crash": async () => {
+    setTimeout(() => process.exit(1), 100);
+    return [200, { crashing: true, ...whoami() }];
+  },
+  // Holds ?mb= more MiB, to hit a memory limit.
+  "POST /stress": async (req) => {
+    const mb = Number(new URL(req.url, "http://x").searchParams.get("mb") ?? 64);
+    for (let i = 0; i < mb; i++) held.push(Buffer.alloc(1024 * 1024, 1));
+    return [200, { held_mb: held.length, rss_mb: Math.round(process.memoryUsage().rss / 1048576) }];
+  },
+  // Spins the CPU for ?ms=, to show a CPU limit in the charts.
+  "POST /cpu": async (req) => {
+    const ms = Math.min(Number(new URL(req.url, "http://x").searchParams.get("ms") ?? 2000), 60_000);
+    const end = Date.now() + ms;
+    let n = 0;
+    while (Date.now() < end) n++;
+    return [200, { spun_ms: ms, loops: n }];
+  },
+  // Lines written to a file in the service's volume, kept across deploys.
+  "GET /files": async () => {
+    if (!dataDir) return [404, { error: "DATA_DIR is not set" }];
+    await mkdir(dataDir, { recursive: true });
+    const lines = await readFile(join(dataDir, "lines.txt"), "utf8").catch(() => "");
+    return [200, { dir: dataDir, files: await readdir(dataDir), lines: lines.split("\n").filter(Boolean) }];
+  },
+  "POST /files": async (req) => {
+    if (!dataDir) return [404, { error: "DATA_DIR is not set" }];
+    const { line } = await readJson(req);
+    if (typeof line !== "string" || !line.trim()) {
+      return [400, { error: 'send JSON like {"line": "hello"}' }];
+    }
+    await mkdir(dataDir, { recursive: true });
+    await appendFile(join(dataDir, "lines.txt"), `${line.trim()}\n`);
+    return [201, { line: line.trim(), ...whoami() }];
+  },
+  "GET /logs": async (req) => {
+    const n = Math.min(Number(new URL(req.url, "http://x").searchParams.get("n") ?? 100), 10_000);
+    for (let i = 1; i <= n; i++) console.log(`log line ${i} of ${n}`);
+    console.error(`${n} lines written, this one to stderr`);
+    return [200, { written: n }];
+  },
 };
 
 const server = createServer(async (req, res) => {
@@ -140,14 +238,21 @@ const server = createServer(async (req, res) => {
   }
 });
 
-const shutdown = async () => {
-  server.close();
-  await Promise.allSettled([db.end(), cache.quit()]);
-  process.exit(0);
+// Stops taking connections and waits for open requests (GET /slow among
+// them) before closing the databases, so a deploy drops none.
+const shutdown = () => {
+  console.log("shutting down");
+  server.close(async () => {
+    await Promise.allSettled([db.end(), cache.quit()]);
+    process.exit(0);
+  });
+  server.closeIdleConnections();
 };
 process.on("SIGTERM", shutdown);
 process.on("SIGINT", shutdown);
 
-server.listen(port, () => console.log(`listening on :${port}`));
+server.listen(port, () =>
+  console.log(`listening on :${port} on ${process.env.MERIDIAN_NODE_NAME ?? hostname()}`),
+);
 cache.connect().catch((err) => console.error("redis connect:", err.message));
 migrate();
