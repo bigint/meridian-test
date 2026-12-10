@@ -9,7 +9,8 @@ import { createClient } from "redis";
 const port = Number(process.env.PORT ?? 8080);
 const databaseUrl = process.env.DATABASE_URL;
 const redisUrl = process.env.REDIS_URL;
-const clickhouseUrl = process.env.CLICKHOUSE_URL;
+// Read replicas, one a region: Postgres URLs, comma-separated.
+const replicaUrls = (process.env.REPLICA_URLS ?? "").split(",").map((url) => url.trim()).filter(Boolean);
 const uploadsUrl = new URL(process.env.UPLOADS_URL ?? "http://uploads.meridian.internal:8080");
 const echoUrl = new URL(process.env.ECHO_URL ?? "http://echo.meridian.internal:8080");
 // Testing knobs, all off by default.
@@ -18,46 +19,33 @@ const failHealth = process.env.FAIL_HEALTH === "1";
 const dataDir = process.env.DATA_DIR;
 const startedAt = new Date();
 
-if (!databaseUrl || !redisUrl || !clickhouseUrl) {
-  console.error("DATABASE_URL, REDIS_URL and CLICKHOUSE_URL must be set");
+if (!databaseUrl || !redisUrl) {
+  console.error("DATABASE_URL and REDIS_URL must be set");
   process.exit(1);
 }
 
+// DATABASE_URL points at PgBouncer, which sends every query on to the primary.
 const db = new pg.Pool({ connectionString: databaseUrl, max: 5 });
 db.on("error", (err) => console.error("postgres:", err.message));
+
+// PgBouncer's own console, the database named pgbouncer behind the same
+// address: it answering shows DATABASE_URL goes through PgBouncer.
+const bouncerUrl = new URL(databaseUrl);
+bouncerUrl.pathname = "/pgbouncer";
+const bouncer = new pg.Pool({ connectionString: bouncerUrl.href, max: 1 });
+bouncer.on("error", (err) => console.error("pgbouncer:", err.message));
+
+const replicas = replicaUrls.map((url) => {
+  const pool = new pg.Pool({ connectionString: url, max: 2, connectionTimeoutMillis: 5000 });
+  pool.on("error", (err) => console.error(`replica ${new URL(url).hostname}:`, err.message));
+  return { host: new URL(url).hostname, pool };
+});
 
 const cache = createClient({
   url: redisUrl,
   socket: { reconnectStrategy: (retries) => Math.min(retries * 200, 5000) },
 });
 cache.on("error", (err) => console.error("redis:", err.message));
-
-// ClickHouse over its HTTP port. fetch refuses a URL with a user and
-// password in it, so they go in a header instead.
-const clickhouseTarget = new URL(clickhouseUrl);
-const clickhouseAuth = `Basic ${Buffer.from(
-  `${decodeURIComponent(clickhouseTarget.username)}:${decodeURIComponent(clickhouseTarget.password)}`,
-).toString("base64")}`;
-clickhouseTarget.username = "";
-clickhouseTarget.password = "";
-
-const clickhouse = async (query, { params = {}, body } = {}) => {
-  const url = new URL(clickhouseTarget);
-  url.searchParams.set("query", query);
-  for (const [name, value] of Object.entries(params)) url.searchParams.set(`param_${name}`, value);
-  const res = await fetch(url, {
-    method: "POST",
-    headers: { authorization: clickhouseAuth },
-    body,
-    signal: AbortSignal.timeout(5000),
-  });
-  const text = await res.text();
-  if (!res.ok) throw new Error(`clickhouse: ${text.trim().split("\n")[0]}`);
-  return text;
-};
-
-const clickhouseRows = async (query, params) =>
-  JSON.parse(await clickhouse(`${query} FORMAT JSON`, { params })).data;
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
@@ -77,41 +65,23 @@ const retry = async (name, fn) => {
 };
 
 const migrate = () =>
-  Promise.all([
-    retry("postgres", () =>
-      db.query(`
-        CREATE TABLE IF NOT EXISTS notes (
-          id BIGSERIAL PRIMARY KEY,
-          body TEXT NOT NULL,
-          created_at TIMESTAMPTZ NOT NULL DEFAULT now()
-        );
-        CREATE TABLE IF NOT EXISTS jobs (
-          id BIGSERIAL PRIMARY KEY,
-          input TEXT NOT NULL,
-          output TEXT,
-          worker TEXT,
-          created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
-          done_at TIMESTAMPTZ
-        );
-      `),
-    ),
-    retry("clickhouse", () =>
-      clickhouse(`
-        CREATE TABLE IF NOT EXISTS events (
-          at DateTime64(3) DEFAULT now64(3),
-          kind LowCardinality(String),
-          detail String,
-          node String
-        ) ENGINE = MergeTree ORDER BY at
-      `),
-    ),
-  ]);
-
-// One row in ClickHouse for each visit, note and job, and for e2e markers.
-const record = (kind, detail = "") =>
-  clickhouse("INSERT INTO events (kind, detail, node) FORMAT JSONEachRow", {
-    body: JSON.stringify({ kind, detail, node: process.env.MERIDIAN_NODE_NAME ?? hostname() }),
-  });
+  retry("postgres", () =>
+    db.query(`
+      CREATE TABLE IF NOT EXISTS notes (
+        id BIGSERIAL PRIMARY KEY,
+        body TEXT NOT NULL,
+        created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+      );
+      CREATE TABLE IF NOT EXISTS jobs (
+        id BIGSERIAL PRIMARY KEY,
+        input TEXT NOT NULL,
+        output TEXT,
+        worker TEXT,
+        created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+        done_at TIMESTAMPTZ
+      );
+    `),
+  );
 
 const send = (res, status, body) => {
   res.writeHead(status, { "content-type": "application/json" });
@@ -138,14 +108,14 @@ const check = async (fn) => {
 };
 
 const health = async () => {
-  const [postgres, redis, clickhouseCheck] = await Promise.all([
+  const [postgres, pgbouncer, redis] = await Promise.all([
     check(() => db.query("SELECT 1")),
+    check(() => bouncer.query("SHOW VERSION")),
     check(() => cache.ping()),
-    check(() => clickhouse("SELECT 1")),
   ]);
   const waiting = Date.now() - startedAt.getTime() < startDelay;
-  const ok = postgres.ok && redis.ok && clickhouseCheck.ok && !waiting && !failHealth;
-  return { ok, postgres, redis, clickhouse: clickhouseCheck, ...(waiting && { waiting: true }), ...(failHealth && { failing: true }) };
+  const ok = postgres.ok && pgbouncer.ok && redis.ok && !waiting && !failHealth;
+  return { ok, postgres, pgbouncer, redis, ...(waiting && { waiting: true }), ...(failHealth && { failing: true }) };
 };
 
 const whoami = () => ({
@@ -189,9 +159,37 @@ const addNote = async (body) => {
     [body],
   );
   await cache.del(NOTES_KEY);
-  await record("note");
   return rows[0];
 };
+
+// Asks every replica which node it is on, how long ago it last replayed a
+// change from the primary and, with a note's body, whether that note has
+// reached it.
+const replicaStates = (body) =>
+  Promise.all(
+    replicas.map(async ({ host, pool }) => {
+      try {
+        const { rows } = await pool.query(
+          `SELECT current_setting('cluster_name') AS node,
+                  pg_is_in_recovery() AS replica,
+                  extract(epoch FROM now() - pg_last_xact_replay_timestamp()) AS replayed_ago_s,
+                  CASE WHEN $1::text IS NULL THEN NULL
+                       ELSE (SELECT count(*) FROM notes WHERE body = $1)::int END AS matching`,
+          [body],
+        );
+        const row = rows[0];
+        return {
+          host,
+          node: row.node,
+          replica: row.replica,
+          replayed_ago_s: row.replayed_ago_s === null ? null : Number(Number(row.replayed_ago_s).toFixed(3)),
+          ...(body !== null && { matching: row.matching }),
+        };
+      } catch (err) {
+        return { host, error: err.message };
+      }
+    }),
+  );
 
 // Sends a request on to another service over the private network, body
 // and all, for routes that belong to that service.
@@ -256,7 +254,6 @@ const routes = {
   "GET /visits": async () => {
     const visits = await cache.incr("visits");
     const { rows } = await db.query("SELECT now() AS now, version() AS version");
-    await record("visit");
     return [200, { visits, postgres: rows[0] }];
   },
   "GET /notes": async (req) => [
@@ -281,7 +278,6 @@ const routes = {
       [input.trim()],
     );
     await cache.lPush("jobs", String(rows[0].id));
-    await record("job", String(rows[0].id));
     return [202, rows[0]];
   },
   "GET /jobs": async () => {
@@ -290,38 +286,11 @@ const routes = {
     );
     return [200, { queued: await cache.lLen("jobs"), jobs: rows }];
   },
-  // Events in ClickHouse: counts by kind, the latest few, and with
-  // ?detail= how many have that detail.
-  "GET /events": async (req) => {
-    const detail = new URL(req.url, "http://x").searchParams.get("detail");
-    const [kinds, recent, matching] = await Promise.all([
-      clickhouseRows("SELECT kind, count() AS count FROM events GROUP BY kind ORDER BY kind"),
-      clickhouseRows("SELECT at, kind, detail, node FROM events ORDER BY at DESC LIMIT 10"),
-      detail === null
-        ? null
-        : clickhouseRows("SELECT count() AS count FROM events WHERE detail = {detail:String}", {
-            detail,
-          }),
-    ]);
-    const total = kinds.reduce((sum, row) => sum + Number(row.count), 0);
-    return [
-      200,
-      {
-        total,
-        kinds: kinds.map((row) => ({ kind: row.kind, count: Number(row.count) })),
-        recent,
-        ...(matching && { matching: Number(matching[0].count) }),
-      },
-    ];
-  },
-  "POST /events": async (req) => {
-    const { kind, detail } = await readJson(req);
-    if (typeof kind !== "string" || !kind.trim()) {
-      return [400, { error: 'send JSON like {"kind": "e2e", "detail": "run 1"}' }];
-    }
-    await record(kind.trim(), typeof detail === "string" ? detail : "");
-    return [201, { kind: kind.trim(), detail: detail ?? "" }];
-  },
+  // Each read replica, and with ?body= whether that note has reached it.
+  "GET /replicas": async (req) => [
+    200,
+    { replicas: await replicaStates(new URL(req.url, "http://x").searchParams.get("body")) },
+  ],
   "GET /echo": async () => [200, await echo()],
   // Answers after ?ms=, to keep a request open across a deploy.
   "GET /slow": async (req) => {
@@ -395,7 +364,7 @@ const server = createServer(async (req, res) => {
 const shutdown = () => {
   console.log("shutting down");
   server.close(async () => {
-    await Promise.allSettled([db.end(), cache.quit()]);
+    await Promise.allSettled([db.end(), bouncer.end(), ...replicas.map(({ pool }) => pool.end()), cache.quit()]);
     process.exit(0);
   });
   server.closeIdleConnections();

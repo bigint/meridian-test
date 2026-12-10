@@ -1,21 +1,24 @@
 # meridian-test
 
-A small app for testing Meridian end to end. It is a Turborepo monorepo with five apps: a JSON API that uses Postgres, Redis and ClickHouse, a worker, a web front end, a Python uploads service and a Go echo service. All eight run as services in one Meridian project, and `pnpm e2e` checks the whole thing.
+A small app for testing Meridian end to end. It is a Turborepo monorepo with five apps: a JSON API that uses Postgres through PgBouncer, Postgres read replicas in other regions and Redis, a worker, a web front end, a Python uploads service and a Go echo service. With Postgres, its replicas, PgBouncer and Redis they all run as services in one Meridian project, and `pnpm e2e` checks the whole thing.
 
 | App | What it is | Domain |
 | --- | --- | --- |
-| [`apps/api`](apps/api) | Node API using Postgres and Redis | `meridian-test-api.yoginth.com` |
+| [`apps/api`](apps/api) | Node API using Postgres, through PgBouncer, its read replicas and Redis | `meridian-test-api.yoginth.com` |
 | [`apps/web`](apps/web) | React + Vite page served by a small Node server, which sends `/api/*` to the API over the private network and has a WebSocket at `/ws` | `meridian-test.yoginth.com` |
 | [`apps/worker`](apps/worker) | Does the jobs the API queues in Redis. No Dockerfile, so Meridian builds it with Railpack | none |
 | [`apps/uploads`](apps/uploads) | Python, no dependencies, built by Railpack. Keeps uploaded files on its volume; the API sends `/uploads/*` to it | none |
 | [`apps/echo`](apps/echo) | Go, built by Railpack, on two or more nodes. Says which node and container answered | none |
+| [`apps/postgres`](apps/postgres) | The Postgres primary: `postgres:17-alpine` that lets replicas stream from it | none |
+| [`apps/postgres-replica`](apps/postgres-replica) | A read replica: copies the primary on its first start, then streams from it | none |
+| [`apps/pgbouncer`](apps/pgbouncer) | PgBouncer in front of the primary, on every node | none |
 
 ## API endpoints
 
 | Route | What it does |
 | --- | --- |
 | `GET /` | App info: service, project, commit and domain, from Meridian's variables |
-| `GET /health` | Pings Postgres, Redis and ClickHouse. Returns 200, or 503 if any is down |
+| `GET /health` | Pings Postgres through PgBouncer, PgBouncer's own console and Redis. Returns 200, or 503 if any is down |
 | `GET /visits` | Adds one to a counter in Redis and reads the time and version from Postgres |
 | `GET /notes` | Lists the latest 20 notes, cached in Redis for 30 s (`source` says where they came from). `?body=` finds notes with that text, skipping the cache |
 | `POST /notes` | `{"body": "hello"}` adds a note to Postgres and clears the cache |
@@ -27,7 +30,7 @@ A small app for testing Meridian end to end. It is a Turborepo monorepo with fiv
 | `POST /stress?mb=64` | Holds that much more memory, to hit a memory limit |
 | `POST /cpu?ms=2000` | Spins the CPU, to see a CPU limit |
 | `GET /logs?n=100` | Writes that many log lines, and one to stderr |
-| `GET /events`, `POST /events` | Counts by kind of the events in ClickHouse, which gets one for each visit, note and job. `?detail=` adds how many have that detail. `{"kind": "e2e", "detail": "x"}` adds one |
+| `GET /replicas` | Each read replica in `REPLICA_URLS`: its node and how long ago it last replayed a change. `?body=` adds how many notes with that text it has |
 | `GET /echo` | Calls every address of `echo.meridian.internal`, one for each node it runs on, and lists who answered |
 | `/uploads/*` | Sent on to the uploads service: `GET /uploads/files` lists files, `PUT /uploads/files/<name>` saves the body, `GET /uploads/files/<name>` reads it back |
 
@@ -37,18 +40,47 @@ The API creates the `notes` table on startup. If Postgres isn't up yet it keeps 
 
 ## Meridian setup
 
-Create one project, `meridian-test`, with eight services. The private names below (`api.meridian.internal`, `postgres.meridian.internal` and so on) depend on the service names, so if you name the services differently, change the URLs to match.
+Create one project, `meridian-test`, with these services. The private names below (`api.meridian.internal`, `postgres.meridian.internal` and so on) depend on the service names, so if you name the services differently, change the URLs to match.
 
-Both repo services build from the repo root, because each Dockerfile needs the whole workspace (it runs `turbo prune`). Leave the root directory as `/` and set the Dockerfile path instead.
+The api and web build from the repo root, because each Dockerfile needs the whole workspace (it runs `turbo prune`). Leave the root directory as `/` and set the Dockerfile path instead. The others build from their own folder.
 
-### `postgres`: image service
+Generate one Postgres password (`openssl rand -hex 24`) and use it everywhere below.
 
-- Image: `postgres:17-alpine`
+### `postgres`: repo service, the primary
+
+- Repo: this repository, branch `main`, root `apps/postgres` (its Dockerfile)
+- Watch paths: `apps/postgres/**`
 - Volume path: `/var/lib/postgresql/data`
 - Variables:
   - `POSTGRES_USER=meridian`
   - `POSTGRES_DB=meridian`
-  - `POSTGRES_PASSWORD=<generate one: openssl rand -hex 24>`
+  - `POSTGRES_PASSWORD=<the password>`
+- One node, say in `blr`. No domain
+
+### `postgres-<region>`: repo service, one for each other region
+
+For example `postgres-lhr`, `postgres-sin` and `postgres-iad`. Each is a read replica: on its first start it copies the primary into its volume, then it streams every change. A replica is read only.
+
+- Repo: this repository, branch `main`, root `apps/postgres-replica` (its Dockerfile)
+- Watch paths: `apps/postgres-replica/**`
+- Volume path: `/var/lib/postgresql/data`
+- Variables:
+  - `POSTGRES_USER=meridian`
+  - `POSTGRES_PASSWORD=<the password>`
+  - `PRIMARY_HOST=postgres.meridian.internal` (this is also the default)
+- One node in its region. No domain
+
+### `pgbouncer`: repo service
+
+- Repo: this repository, branch `main`, root `apps/pgbouncer` (its Dockerfile)
+- Watch paths: `apps/pgbouncer/**`
+- Port: `5432`
+- Variables:
+  - `DB_USER=meridian`
+  - `DB_PASSWORD=<the password>`
+  - `DB_NAME=meridian`
+  - `DB_HOST=postgres.meridian.internal` (this is also the default)
+- No volume, so it can run on more than one node: put it on two or more
 - No domain
 
 ### `redis`: image service
@@ -56,16 +88,6 @@ Both repo services build from the repo root, because each Dockerfile needs the w
 - Image: `redis:8-alpine`
 - Volume path: `/data`
 - No variables, no domain
-
-### `clickhouse`: image service
-
-- Image: `clickhouse/clickhouse-server:25.8`
-- Port: `8123`
-- Volume path: `/var/lib/clickhouse`
-- Variables:
-  - `CLICKHOUSE_USER=meridian`
-  - `CLICKHOUSE_PASSWORD=<generate one: openssl rand -hex 24>`
-- No domain
 
 ### `api`: repo service
 
@@ -76,9 +98,9 @@ Both repo services build from the repo root, because each Dockerfile needs the w
 - Health path: `/health`
 - Volume path: `/data`
 - Variables:
-  - `DATABASE_URL=postgres://meridian:<same password>@postgres.meridian.internal:5432/meridian`
+  - `DATABASE_URL=postgres://meridian:<the password>@pgbouncer.meridian.internal:5432/meridian`
+  - `REPLICA_URLS=postgres://meridian:<the password>@postgres-lhr.meridian.internal:5432/meridian,postgres://meridian:<the password>@postgres-sin.meridian.internal:5432/meridian,postgres://meridian:<the password>@postgres-iad.meridian.internal:5432/meridian` (one for each replica)
   - `REDIS_URL=redis://redis.meridian.internal:6379`
-  - `CLICKHOUSE_URL=http://meridian:<clickhouse password>@clickhouse.meridian.internal:8123`
   - `DATA_DIR=/data`
   - `UPLOADS_URL=http://uploads.meridian.internal:8080` and `ECHO_URL=http://echo.meridian.internal:8080` (these are also the defaults)
 - Domain: `meridian-test-api.yoginth.com`
@@ -130,23 +152,28 @@ pnpm e2e
 
 It runs against `https://meridian-test.yoginth.com` and `https://meridian-test-api.yoginth.com`; set `E2E_WEB` and `E2E_API` to check another deploy. It checks, through the public domains:
 
-- the web page loads, and `/health` is 200 with Postgres, Redis and ClickHouse up, on the API's own domain and through web
+- the web page loads, and `/health` is 200 with Postgres, PgBouncer and Redis up, on the API's own domain and through web
 - visits count up in Redis, a note saves to Postgres and a queued job comes back done by the worker
-- visits, notes and jobs land in ClickHouse as events
+- a new note reaches every read replica, each on its own node
 - a line saves to the API's volume and a file round-trips through the uploads service
 - every copy of echo answers, with the start command, from two or more nodes
 - the WebSocket at `/ws` passes the proxy and says which node served web and api
 
-Each run also leaves a marker in Postgres, ClickHouse, the API's volume and the uploads volume, and keeps it in `.e2e.json`. The next run checks they are still there and that the visit count didn't go back, so run it, redeploy, and run it again to test the volumes.
+Each run also leaves a marker in Postgres and its replicas, the API's volume and the uploads volume, and keeps it in `.e2e.json`. The next run checks they are still there and that the visit count didn't go back, so run it, redeploy, and run it again to test the volumes.
 
 ## Running locally
 
 ```bash
-docker run -d --rm --name mt-postgres -e POSTGRES_USER=meridian -e POSTGRES_PASSWORD=local -e POSTGRES_DB=meridian -p 55432:5432 postgres:17-alpine
+docker network create mt
+docker build -t mt-postgres apps/postgres
+docker build -t mt-postgres-replica apps/postgres-replica
+docker build -t mt-pgbouncer apps/pgbouncer
+docker run -d --rm --name mt-postgres --network mt -e POSTGRES_USER=meridian -e POSTGRES_PASSWORD=local -e POSTGRES_DB=meridian mt-postgres
+docker run -d --rm --name mt-replica --network mt -e POSTGRES_USER=meridian -e POSTGRES_PASSWORD=local -e PRIMARY_HOST=mt-postgres -p 55433:5432 mt-postgres-replica
+docker run -d --rm --name mt-pgbouncer --network mt -e DB_USER=meridian -e DB_PASSWORD=local -e DB_NAME=meridian -e DB_HOST=mt-postgres -p 55432:5432 mt-pgbouncer
 docker run -d --rm --name mt-redis -p 56379:6379 redis:8-alpine
-docker run -d --rm --name mt-clickhouse -e CLICKHOUSE_USER=meridian -e CLICKHOUSE_PASSWORD=local -p 58123:8123 clickhouse/clickhouse-server:25.8
 pnpm install
-DATABASE_URL=postgres://meridian:local@localhost:55432/meridian REDIS_URL=redis://localhost:56379 CLICKHOUSE_URL=http://meridian:local@localhost:58123 UPLOADS_URL=http://localhost:8082 ECHO_URL=http://localhost:8083 DATA_DIR=./data pnpm dev
+DATABASE_URL=postgres://meridian:local@localhost:55432/meridian REPLICA_URLS=postgres://meridian:local@localhost:55433/meridian REDIS_URL=redis://localhost:56379 UPLOADS_URL=http://localhost:8082 ECHO_URL=http://localhost:8083 DATA_DIR=./data pnpm dev
 ```
 
 `pnpm dev` starts the API on `:8080` and the web app on `:5173`, which sends `/api` to the API. The uploads and echo services aren't Node apps, so start them on their own:

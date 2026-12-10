@@ -55,7 +55,7 @@ const ok = async (base, path, init) => {
 };
 
 const checks = (health) =>
-  ["postgres", "redis", "clickhouse"]
+  ["postgres", "pgbouncer", "redis"]
     .map((name) => `${name} ${health[name]?.ok ? `${health[name].ms} ms` : `down (${health[name]?.error})`}`)
     .join(", ");
 
@@ -125,20 +125,30 @@ await step("the worker does a queued job", async () => {
   throw new Error(`job ${job.id} not done after 30 s`);
 });
 
-await step("events land in ClickHouse", async () => {
-  await ok(web, "/api/events", { method: "POST", json: { kind: "e2e", detail: run } });
-  const events = await ok(web, `/api/events?detail=${encodeURIComponent(run)}`);
-  expect(events.matching === 1, `${events.matching} rows for this run`);
-  const kinds = new Set(events.kinds.map((row) => row.kind));
-  for (const kind of ["visit", "note", "job"]) expect(kinds.has(kind), `no ${kind} events`);
-  after.event = run;
-  return `${events.total} in all`;
+await step("replicas in other regions get the note", async () => {
+  for (let i = 0; i < 15; i++) {
+    const { replicas } = await ok(web, `/api/replicas?body=${encodeURIComponent(run)}`);
+    expect(replicas.length > 0, "no replicas: set REPLICA_URLS on the api");
+    const broken = replicas.filter((replica) => replica.error);
+    expect(broken.length === 0, broken.map((replica) => `${replica.host}: ${replica.error}`).join(", "));
+    const primary = replicas.filter((replica) => !replica.replica);
+    expect(primary.length === 0, `${primary.map((replica) => replica.host).join(", ")} is no replica`);
+    if (replicas.every((replica) => replica.matching === 1)) {
+      return replicas.map((replica) => `${replica.host} on ${replica.node}`).join(", ");
+    }
+    await sleep(1000);
+  }
+  throw new Error("the note didn't reach every replica in 15 s");
 });
 
-if (before?.event) {
-  await step("last run's event is still in ClickHouse", async () => {
-    const events = await ok(web, `/api/events?detail=${encodeURIComponent(before.event)}`);
-    expect(events.matching > 0, `no event "${before.event}": ClickHouse lost its data`);
+if (before?.note) {
+  await step("last run's note is still on every replica", async () => {
+    const { replicas } = await ok(web, `/api/replicas?body=${encodeURIComponent(before.note)}`);
+    const lost = replicas.filter((replica) => !(replica.matching > 0));
+    expect(
+      lost.length === 0,
+      `no note "${before.note}" on ${lost.map((replica) => replica.host).join(", ")}: lost its data`,
+    );
   });
 }
 

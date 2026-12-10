@@ -1,7 +1,7 @@
 import { type FormEvent, useCallback, useEffect, useState } from "react";
 
 type Check = { ok: boolean; ms?: number; error?: string };
-type Health = { ok: boolean; postgres: Check; redis: Check; clickhouse: Check };
+type Health = { ok: boolean; postgres: Check; pgbouncer: Check; redis: Check };
 type Who = {
   service: string | null;
   node: string | null;
@@ -23,11 +23,14 @@ type Live = { tick: number; at: string; web: Who; api?: Who; api_error?: string 
 type Visits = { visits: number; postgres: { now: string; version: string } };
 type Note = { id: string; body: string; created_at: string };
 type Notes = { source: "postgres" | "redis"; notes: Note[] };
-type Events = {
-  total: number;
-  kinds: { kind: string; count: number }[];
-  recent: { at: string; kind: string; detail: string; node: string }[];
+type Replica = {
+  host: string;
+  node?: string;
+  replica?: boolean;
+  replayed_ago_s?: number | null;
+  error?: string;
 };
+type Replicas = { replicas: Replica[] };
 type Upload = { name: string; bytes: number; modified: string };
 type Uploads = { dir: string; node: string; files: Upload[] };
 type EchoAnswer = {
@@ -91,8 +94,8 @@ const HealthPanel = () => {
       ) : (
         <>
           <Status name="Postgres" check={health?.postgres} />
+          <Status name="PgBouncer" check={health?.pgbouncer} />
           <Status name="Redis" check={health?.redis} />
-          <Status name="ClickHouse" check={health?.clickhouse} />
         </>
       )}
     </section>
@@ -388,13 +391,16 @@ const FilesPanel = () => {
   );
 };
 
-const EventsPanel = () => {
-  const [events, setEvents] = useState<Events>();
+const ago = (seconds?: number | null) =>
+  seconds === null || seconds === undefined ? "nothing replayed yet" : `last change ${seconds.toFixed(1)} s ago`;
+
+const ReplicasPanel = () => {
+  const [replicas, setReplicas] = useState<Replicas>();
   const [error, setError] = useState<string>();
 
   const load = useCallback(async () => {
     try {
-      setEvents(await api<Events>("/events"));
+      setReplicas(await api<Replicas>("/replicas"));
       setError(undefined);
     } catch (err) {
       setError((err as Error).message);
@@ -410,19 +416,26 @@ const EventsPanel = () => {
   return (
     <section>
       <h2>
-        Events
-        {events && <span className="badge">{events.total} in ClickHouse</span>}
+        Replicas
+        {replicas && <span className="badge">{replicas.replicas.length} regions</span>}
       </h2>
-      <p className="muted">Each visit, note and job adds a row to ClickHouse, which keeps them on its volume.</p>
+      <p className="muted">Read replicas of Postgres on nodes in other regions, each streaming from the primary onto its own volume.</p>
       {error && <p className="error">{error}</p>}
-      {!events && !error ? (
+      {!replicas && !error ? (
         <Spinner />
+      ) : replicas?.replicas.length === 0 ? (
+        <p className="muted">No replicas: set REPLICA_URLS on the api.</p>
       ) : (
         <ul className="notes">
-          {events?.kinds.map((row) => (
-            <li key={row.kind}>
-              <span>{row.kind}</span>
-              <strong>{row.count}</strong>
+          {replicas?.replicas.map((replica) => (
+            <li key={replica.host}>
+              <span>
+                {replica.error ? <span className="error">{replica.error}</span> : replica.node}
+              </span>
+              <span className="muted small">
+                {replica.host}
+                {!replica.error && ` · ${ago(replica.replayed_ago_s)}`}
+              </span>
             </li>
           ))}
         </ul>
@@ -584,7 +597,7 @@ export const App = () => {
       <LivePanel />
       <JobsPanel />
       <FilesPanel />
-      <EventsPanel />
+      <ReplicasPanel />
       <UploadsPanel />
       <EchoPanel />
     </main>
