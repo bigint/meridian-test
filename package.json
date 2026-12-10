@@ -8,6 +8,7 @@
   "scripts": {
     "build": "turbo run build",
     "dev": "turbo run dev",
+    "e2e": "node scripts/e2e.mjs",
     "typecheck": "turbo run typecheck"
   },
   "devDependencies": {

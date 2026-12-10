@@ -1,7 +1,7 @@
 import { type FormEvent, useCallback, useEffect, useState } from "react";
 
 type Check = { ok: boolean; ms?: number; error?: string };
-type Health = { ok: boolean; postgres: Check; redis: Check };
+type Health = { ok: boolean; postgres: Check; redis: Check; clickhouse: Check };
 type Who = {
   service: string | null;
   node: string | null;
@@ -23,6 +23,22 @@ type Live = { tick: number; at: string; web: Who; api?: Who; api_error?: string 
 type Visits = { visits: number; postgres: { now: string; version: string } };
 type Note = { id: string; body: string; created_at: string };
 type Notes = { source: "postgres" | "redis"; notes: Note[] };
+type Events = {
+  total: number;
+  kinds: { kind: string; count: number }[];
+  recent: { at: string; kind: string; detail: string; node: string }[];
+};
+type Upload = { name: string; bytes: number; modified: string };
+type Uploads = { dir: string; node: string; files: Upload[] };
+type EchoAnswer = {
+  address: string;
+  node?: string;
+  container?: string;
+  start_command?: boolean;
+  go?: string;
+  error?: string;
+};
+type Echo = { host: string; answers: EchoAnswer[] };
 
 const api = async <T,>(path: string, init?: RequestInit): Promise<T> => {
   const res = await fetch(`/api${path}`, {
@@ -76,6 +92,7 @@ const HealthPanel = () => {
         <>
           <Status name="Postgres" check={health?.postgres} />
           <Status name="Redis" check={health?.redis} />
+          <Status name="ClickHouse" check={health?.clickhouse} />
         </>
       )}
     </section>
@@ -371,6 +388,177 @@ const FilesPanel = () => {
   );
 };
 
+const EventsPanel = () => {
+  const [events, setEvents] = useState<Events>();
+  const [error, setError] = useState<string>();
+
+  const load = useCallback(async () => {
+    try {
+      setEvents(await api<Events>("/events"));
+      setError(undefined);
+    } catch (err) {
+      setError((err as Error).message);
+    }
+  }, []);
+
+  useEffect(() => {
+    load();
+    const timer = setInterval(load, 5000);
+    return () => clearInterval(timer);
+  }, [load]);
+
+  return (
+    <section>
+      <h2>
+        Events
+        {events && <span className="badge">{events.total} in ClickHouse</span>}
+      </h2>
+      <p className="muted">Each visit, note and job adds a row to ClickHouse, which keeps them on its volume.</p>
+      {error && <p className="error">{error}</p>}
+      {!events && !error ? (
+        <Spinner />
+      ) : (
+        <ul className="notes">
+          {events?.kinds.map((row) => (
+            <li key={row.kind}>
+              <span>{row.kind}</span>
+              <strong>{row.count}</strong>
+            </li>
+          ))}
+        </ul>
+      )}
+    </section>
+  );
+};
+
+const size = (bytes: number) =>
+  bytes < 1024 ? `${bytes} B` : bytes < 1048576 ? `${(bytes / 1024).toFixed(1)} KB` : `${(bytes / 1048576).toFixed(1)} MB`;
+
+const UploadsPanel = () => {
+  const [uploads, setUploads] = useState<Uploads>();
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string>();
+
+  const load = useCallback(async () => {
+    try {
+      setUploads(await api<Uploads>("/uploads/files"));
+      setError(undefined);
+    } catch (err) {
+      setError((err as Error).message);
+    }
+  }, []);
+
+  useEffect(() => {
+    load();
+  }, [load]);
+
+  const upload = async (event: FormEvent<HTMLFormElement>) => {
+    event.preventDefault();
+    const form = event.currentTarget;
+    const file = (form.elements.namedItem("file") as HTMLInputElement).files?.[0];
+    if (!file) return;
+    setBusy(true);
+    try {
+      const name = file.name.replace(/[^A-Za-z0-9._-]/g, "-").replace(/^\./, "-");
+      await api(`/uploads/files/${encodeURIComponent(name)}`, {
+        method: "PUT",
+        body: file,
+        headers: { "content-type": "application/octet-stream" },
+      });
+      form.reset();
+      await load();
+    } catch (err) {
+      setError((err as Error).message);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <section>
+      <h2>
+        Uploads
+        {uploads && <span className="badge">on {uploads.node}</span>}
+      </h2>
+      <p className="muted">Files on the uploads service's volume, a Python app Railpack builds. They should outlive a redeploy.</p>
+      <form className="row" onSubmit={upload}>
+        <input type="file" name="file" />
+        <button type="submit" disabled={busy}>
+          {busy ? <Spinner /> : "Upload"}
+        </button>
+      </form>
+      {error && <p className="error">{error}</p>}
+      {!uploads && !error ? (
+        <Spinner />
+      ) : uploads?.files.length === 0 ? (
+        <p className="muted">No files yet.</p>
+      ) : (
+        <ul className="notes">
+          {uploads?.files.map((file) => (
+            <li key={file.name}>
+              <a href={`/api/uploads/files/${encodeURIComponent(file.name)}`} download>
+                {file.name}
+              </a>
+              <span className="muted small">{size(file.bytes)}</span>
+            </li>
+          ))}
+        </ul>
+      )}
+    </section>
+  );
+};
+
+const EchoPanel = () => {
+  const [echo, setEcho] = useState<Echo>();
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string>();
+
+  const call = useCallback(async () => {
+    setBusy(true);
+    try {
+      setEcho(await api<Echo>("/echo"));
+      setError(undefined);
+    } catch (err) {
+      setError((err as Error).message);
+    } finally {
+      setBusy(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    call();
+  }, [call]);
+
+  const nodes = new Set(echo?.answers.map((answer) => answer.node).filter(Boolean));
+
+  return (
+    <section>
+      <h2>
+        Echo
+        {echo && <span className="badge">{nodes.size} {nodes.size === 1 ? "node" : "nodes"}</span>}
+      </h2>
+      <p className="muted">A Go app on several nodes. The api calls every address its private name has.</p>
+      <button type="button" onClick={call} disabled={busy}>
+        {busy ? <Spinner /> : "Call every copy"}
+      </button>
+      {error && <p className="error">{error}</p>}
+      <ul className="notes">
+        {echo?.answers.map((answer) => (
+          <li key={answer.address}>
+            <span>
+              {answer.error ? <span className="error">{answer.error}</span> : `${answer.node || "local"} · ${answer.container?.slice(0, 12)}`}
+            </span>
+            <span className="muted small">
+              {answer.address}
+              {answer.start_command && " · start command"}
+            </span>
+          </li>
+        ))}
+      </ul>
+    </section>
+  );
+};
+
 export const App = () => {
   const [info, setInfo] = useState<Info>();
 
@@ -396,6 +584,9 @@ export const App = () => {
       <LivePanel />
       <JobsPanel />
       <FilesPanel />
+      <EventsPanel />
+      <UploadsPanel />
+      <EchoPanel />
     </main>
   );
 };

@@ -1,21 +1,23 @@
 # meridian-test
 
-A small app for testing Meridian end to end. It is a Turborepo monorepo with three apps, a JSON API that uses Postgres and Redis, a worker and a web front end, and all five run as services in one Meridian project.
+A small app for testing Meridian end to end. It is a Turborepo monorepo with five apps: a JSON API that uses Postgres, Redis and ClickHouse, a worker, a web front end, a Python uploads service and a Go echo service. All eight run as services in one Meridian project, and `pnpm e2e` checks the whole thing.
 
 | App | What it is | Domain |
 | --- | --- | --- |
 | [`apps/api`](apps/api) | Node API using Postgres and Redis | `meridian-test-api.yoginth.com` |
 | [`apps/web`](apps/web) | React + Vite page served by a small Node server, which sends `/api/*` to the API over the private network and has a WebSocket at `/ws` | `meridian-test.yoginth.com` |
 | [`apps/worker`](apps/worker) | Does the jobs the API queues in Redis. No Dockerfile, so Meridian builds it with Railpack | none |
+| [`apps/uploads`](apps/uploads) | Python, no dependencies, built by Railpack. Keeps uploaded files on its volume; the API sends `/uploads/*` to it | none |
+| [`apps/echo`](apps/echo) | Go, built by Railpack, on two or more nodes. Says which node and container answered | none |
 
 ## API endpoints
 
 | Route | What it does |
 | --- | --- |
 | `GET /` | App info: service, project, commit and domain, from Meridian's variables |
-| `GET /health` | Pings Postgres and Redis. Returns 200, or 503 if either is down |
+| `GET /health` | Pings Postgres, Redis and ClickHouse. Returns 200, or 503 if any is down |
 | `GET /visits` | Adds one to a counter in Redis and reads the time and version from Postgres |
-| `GET /notes` | Lists the latest 20 notes, cached in Redis for 30 s (`source` says where they came from) |
+| `GET /notes` | Lists the latest 20 notes, cached in Redis for 30 s (`source` says where they came from). `?body=` finds notes with that text, skipping the cache |
 | `POST /notes` | `{"body": "hello"}` adds a note to Postgres and clears the cache |
 | `GET /whoami` | Service, node, commit, version and container, from Meridian's variables |
 | `POST /jobs`, `GET /jobs` | `{"input": "hello"}` queues a job; the worker writes the result back |
@@ -25,6 +27,9 @@ A small app for testing Meridian end to end. It is a Turborepo monorepo with thr
 | `POST /stress?mb=64` | Holds that much more memory, to hit a memory limit |
 | `POST /cpu?ms=2000` | Spins the CPU, to see a CPU limit |
 | `GET /logs?n=100` | Writes that many log lines, and one to stderr |
+| `GET /events`, `POST /events` | Counts by kind of the events in ClickHouse, which gets one for each visit, note and job. `?detail=` adds how many have that detail. `{"kind": "e2e", "detail": "x"}` adds one |
+| `GET /echo` | Calls every address of `echo.meridian.internal`, one for each node it runs on, and lists who answered |
+| `/uploads/*` | Sent on to the uploads service: `GET /uploads/files` lists files, `PUT /uploads/files/<name>` saves the body, `GET /uploads/files/<name>` reads it back |
 
 Variables that change how the API behaves, all off by default: `START_DELAY` (seconds `/health` fails after start), `FAIL_HEALTH=1` (`/health` always fails), `DATA_DIR` (where `/files` writes) and `APP_VERSION` (shown by `/whoami`).
 
@@ -32,7 +37,7 @@ The API creates the `notes` table on startup. If Postgres isn't up yet it keeps 
 
 ## Meridian setup
 
-Create one project, `meridian-test`, with five services. The private names below (`api.meridian.internal`, `postgres.meridian.internal`, `redis.meridian.internal`) depend on the service names, so if you name the services differently, change the URLs to match.
+Create one project, `meridian-test`, with eight services. The private names below (`api.meridian.internal`, `postgres.meridian.internal` and so on) depend on the service names, so if you name the services differently, change the URLs to match.
 
 Both repo services build from the repo root, because each Dockerfile needs the whole workspace (it runs `turbo prune`). Leave the root directory as `/` and set the Dockerfile path instead.
 
@@ -52,6 +57,16 @@ Both repo services build from the repo root, because each Dockerfile needs the w
 - Volume path: `/data`
 - No variables, no domain
 
+### `clickhouse`: image service
+
+- Image: `clickhouse/clickhouse-server:25.8`
+- Port: `8123`
+- Volume path: `/var/lib/clickhouse`
+- Variables:
+  - `CLICKHOUSE_USER=meridian`
+  - `CLICKHOUSE_PASSWORD=<generate one: openssl rand -hex 24>`
+- No domain
+
 ### `api`: repo service
 
 - Repo: this repository, branch `main`, root `/`
@@ -63,7 +78,9 @@ Both repo services build from the repo root, because each Dockerfile needs the w
 - Variables:
   - `DATABASE_URL=postgres://meridian:<same password>@postgres.meridian.internal:5432/meridian`
   - `REDIS_URL=redis://redis.meridian.internal:6379`
+  - `CLICKHOUSE_URL=http://meridian:<clickhouse password>@clickhouse.meridian.internal:8123`
   - `DATA_DIR=/data`
+  - `UPLOADS_URL=http://uploads.meridian.internal:8080` and `ECHO_URL=http://echo.meridian.internal:8080` (these are also the defaults)
 - Domain: `meridian-test-api.yoginth.com`
 
 ### `worker`: repo service
@@ -74,6 +91,25 @@ Both repo services build from the repo root, because each Dockerfile needs the w
 - Health path: `/healthz`
 - Variables: the same `DATABASE_URL` and `REDIS_URL` as `api`
 - No domain
+
+### `uploads`: repo service
+
+- Repo: this repository, branch `main`, root `apps/uploads`, no Dockerfile path (Railpack finds `main.py`)
+- Watch paths: `apps/uploads/**`
+- Port: `8080`
+- Health path: `/healthz`
+- Volume path: `/data` (the app writes there; `DATA_DIR` changes it)
+- No variables, no domain
+
+### `echo`: repo service
+
+- Repo: this repository, branch `main`, root `apps/echo`, no Dockerfile path (Railpack finds `go.mod`)
+- Watch paths: `apps/echo/**`
+- Start command: `./out -start-command` (Railpack names the binary `out`; the flag shows the command was used)
+- Port: `8080`
+- No health path, so Meridian waits for the port
+- No volume, so it can run on more than one node: put it on two or more
+- No variables, no domain
 
 ### `web`: repo service
 
@@ -86,13 +122,39 @@ Both repo services build from the repo root, because each Dockerfile needs the w
   - `API_URL=http://api.meridian.internal:8080` (this is also the default)
 - Domain: `meridian-test.yoginth.com`
 
+## End-to-end check
+
+```bash
+pnpm e2e
+```
+
+It runs against `https://meridian-test.yoginth.com` and `https://meridian-test-api.yoginth.com`; set `E2E_WEB` and `E2E_API` to check another deploy. It checks, through the public domains:
+
+- the web page loads, and `/health` is 200 with Postgres, Redis and ClickHouse up, on the API's own domain and through web
+- visits count up in Redis, a note saves to Postgres and a queued job comes back done by the worker
+- visits, notes and jobs land in ClickHouse as events
+- a line saves to the API's volume and a file round-trips through the uploads service
+- every copy of echo answers, with the start command, from two or more nodes
+- the WebSocket at `/ws` passes the proxy and says which node served web and api
+
+Each run also leaves a marker in Postgres, ClickHouse, the API's volume and the uploads volume, and keeps it in `.e2e.json`. The next run checks they are still there and that the visit count didn't go back, so run it, redeploy, and run it again to test the volumes.
+
 ## Running locally
 
 ```bash
 docker run -d --rm --name mt-postgres -e POSTGRES_USER=meridian -e POSTGRES_PASSWORD=local -e POSTGRES_DB=meridian -p 55432:5432 postgres:17-alpine
 docker run -d --rm --name mt-redis -p 56379:6379 redis:8-alpine
+docker run -d --rm --name mt-clickhouse -e CLICKHOUSE_USER=meridian -e CLICKHOUSE_PASSWORD=local -p 58123:8123 clickhouse/clickhouse-server:25.8
 pnpm install
-DATABASE_URL=postgres://meridian:local@localhost:55432/meridian REDIS_URL=redis://localhost:56379 pnpm dev
+DATABASE_URL=postgres://meridian:local@localhost:55432/meridian REDIS_URL=redis://localhost:56379 CLICKHOUSE_URL=http://meridian:local@localhost:58123 UPLOADS_URL=http://localhost:8082 ECHO_URL=http://localhost:8083 DATA_DIR=./data pnpm dev
 ```
 
-`pnpm dev` starts the API on `:8080` and the web app on `:5173`, which sends `/api` to the API.
+`pnpm dev` starts the API on `:8080` and the web app on `:5173`, which sends `/api` to the API. The uploads and echo services aren't Node apps, so start them on their own:
+
+```bash
+PORT=8082 DATA_DIR=./uploads-data python3 apps/uploads/main.py
+```
+
+```bash
+cd apps/echo && PORT=8083 go run . -start-command
+```

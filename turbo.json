@@ -8,7 +8,7 @@
     "dev": {
       "cache": false,
       "persistent": true,
-      "passThroughEnv": ["DATABASE_URL", "REDIS_URL", "API_URL"]
+      "passThroughEnv": ["DATABASE_URL", "REDIS_URL", "CLICKHOUSE_URL", "UPLOADS_URL", "ECHO_URL", "API_URL"]
     },
     "typecheck": {
       "dependsOn": ["^typecheck"],
